@@ -873,6 +873,15 @@ onAuthStateChanged(fbAuth, (user) => {
     <div id="tx-picker-list" style="display:flex;flex-direction:column"></div>
   </div>
 </div>
+<!-- Copy asks which translation, as the app does:  the Korean, the English,
+     or both, labelled with the translations on screen.  Cancel keeps the
+     selection, so another choice is one tap away. -->
+<div id="copy-picker" class="confirm-modal hidden" onclick="if(event.target===this)hlCopyCancel()">
+  <div class="confirm-box" style="max-width:340px;padding:18px 0 10px">
+    <div class="confirm-title" style="display:block;padding:0 22px 8px;font-size:14px;font-weight:700" id="copy-picker-title"></div>
+    <div id="copy-picker-list" style="display:flex;flex-direction:column"></div>
+  </div>
+</div>
 <div id="hl-bar" class="hl-bar">
   <div class="hl-bar-handle" id="hl-bar-handle"></div>
   <div class="hl-bar-swatches">
@@ -2871,7 +2880,42 @@ function hlCleanVerseText(el){
   clone.querySelectorAll('.fn-ref').forEach(function(fn){fn.remove();});
   return clone.textContent.trim().replace(/\s+/g,' ');
 }
+// "3", "3-7", and a selection with gaps as its runs:  "89-96,98,100-104".
+// Never a range that was not all selected.  Same as the app's formatVerseRange.
+function hlFormatRange(nums){
+  if(!nums.length) return '';
+  var parts=[],start=nums[0],prev=nums[0];
+  function close(){parts.push(start===prev?String(start):start+'-'+prev);}
+  for(var i=1;i<nums.length;i++){
+    if(nums[i]===prev+1){prev=nums[i];continue;}
+    close();start=prev=nums[i];
+  }
+  close();
+  return parts.join(',');
+}
 function hlCopy(){
+  var rows=hlSelectedSet.size>0?Array.from(hlSelectedSet):[hlSelected];
+  rows=rows.filter(Boolean);
+  if(rows.length===0)return;
+  var isKo=langOrder==='ko-en';
+  var koLabel=KO_LABELS[currentKoTranslation]||currentKoTranslation;
+  var enLabel=currentTranslation;
+  document.getElementById('copy-picker-title').textContent=isKo?'복사할 역본을 선택하세요.':'Choose what to copy';
+  var opts=[[koLabel,'ko'],[enLabel,'en'],[isKo?'둘 다':'Both','both']];
+  var h='';
+  opts.forEach(function(o){
+    h+='<button class="tx-row" onclick="hlCopyAs(\''+o[1]+'\')"><span class="tx-row-name" style="font-size:15px;font-weight:600">'+esc(o[0])+'</span></button>';
+  });
+  h+='<button class="tx-row" onclick="hlCopyCancel()"><span class="tx-row-name" style="font-size:15px;opacity:.6">'+(isKo?'복사 취소':'Cancel')+'</span></button>';
+  document.getElementById('copy-picker-list').innerHTML=h;
+  document.getElementById('copy-picker').classList.remove('hidden');
+}
+function hlCopyCancel(){
+  document.getElementById('copy-picker').classList.add('hidden');
+}
+function hlCopyAs(which){
+  hlCopyCancel();
+  var wantKo=which!=='en', wantEn=which!=='ko';
   var rows=hlSelectedSet.size>0?Array.from(hlSelectedSet):[hlSelected];
   rows=rows.filter(Boolean);
   if(rows.length===0)return;
@@ -2883,27 +2927,19 @@ function hlCopy(){
     var verseNum=row.id.replace('vr-','');
     var koText=hlCleanVerseText(row.querySelector('.ko-side .vt'));
     var enText=hlCleanVerseText(row.querySelector('.en-side .vt'));
-    if(koText)koLines.push(verseNum+' '+koText);
-    if(enText)enLines.push(verseNum+' '+enText);
+    if(wantKo&&koText)koLines.push(verseNum+' '+koText);
+    if(wantEn&&enText)enLines.push(verseNum+' '+enText);
     verseNumStrs.push(verseNum);
   });
-  // Build verse range string (single verse, contiguous range like 1-3, or list like 1,3,5)
+  // Verse range:  a single verse as it is numbered, else each run of the
+  // selection ("1-3", "1-3,5").
   var verseNums=verseNumStrs.map(function(s){return parseInt(String(s).split('-')[0]);});
-  var rangeStr;
-  if(verseNumStrs.length===1){
-    rangeStr=verseNumStrs[0];
-  } else {
-    var minV=Math.min.apply(null, verseNums);
-    var maxV=Math.max.apply(null, verseNums);
-    if(maxV - minV + 1 === verseNums.length){
-      rangeStr=minV+'-'+maxV;
-    } else {
-      rangeStr=verseNums.join(',');
-    }
-  }
+  var rangeStr=verseNumStrs.length===1?verseNumStrs[0]:hlFormatRange(verseNums);
   var bk=BOOKS[bi];
-  // Verses are Korean-first, English-second; ref line follows the same order
-  var refLine=bk.ko+' '+ci+':'+rangeStr+' / '+bk.en+' '+ci+':'+rangeStr;
+  // Verses are Korean-first, English-second; ref line follows the same order,
+  // and names only the language(s) copied.
+  var koRef=bk.ko+' '+ci+':'+rangeStr, enRef=bk.en+' '+ci+':'+rangeStr;
+  var refLine=wantKo&&wantEn?koRef+' / '+enRef:wantKo?koRef:enRef;
   var blocks=[];
   if(koLines.length)blocks.push(koLines.join('\n'));
   if(enLines.length)blocks.push(enLines.join('\n'));
@@ -2920,10 +2956,15 @@ function hlApply(color){
   var rows=hlSelectedSet.size>0?hlSelectedSet:new Set([hlSelected]);
   var data=hlLoad();
   var changedKeys=[];
+  // Tapping the colour the WHOLE selection already is removes it;  anything
+  // else, a mixed selection included, gives every selected verse that colour.
+  // Decided across the selection, not verse by verse, which would clear some
+  // and colour others from one tap.  Same rule as the app.
+  var allThis=!!color;
+  rows.forEach(function(row){if((data[hlKey(bi,ci,row.id.replace('vr-',''))]||null)!==color)allThis=false;});
   rows.forEach(function(row){
     var n=row.id.replace('vr-',''),k=hlKey(bi,ci,n);
-    var current=data[k]||null;
-    var newColor=(color&&color===current)?null:color;
+    var newColor=allThis?null:color;
     if(newColor){
       data[k]=newColor;
       var vtData=vtLoad();
@@ -2950,14 +2991,25 @@ function hlShowToolbar(row,e){
   var barVisible=bar&&bar.classList.contains('visible');
 
   if(barVisible){
-    // Bar already open — toggle this row into/out of selection
     if(hlSelectedSet.has(row)){
+      // A selected verse:  just that one comes out.
       hlSelectedSet.delete(row);
       row.classList.remove('hl-selected');
       if(hlSelectedSet.size===0){hlHideToolbar();return;}
     } else {
-      hlSelectedSet.add(row);
-      row.classList.add('hl-selected');
+      // Another verse:  everything from the earliest selected to the latest,
+      // the tapped one included, so a passage is two taps.  Walked in page
+      // order, as the app does (lib/verseSelection selectionAfterTap).
+      var scope=row.closest('#content')||document;
+      var all=Array.prototype.slice.call(scope.querySelectorAll('.verse-row'));
+      var lo=all.indexOf(row),hi=lo;
+      hlSelectedSet.forEach(function(r){var i=all.indexOf(r);if(i<0)return;if(i<lo)lo=i;if(i>hi)hi=i;});
+      if(lo<0){hlSelectedSet.add(row);row.classList.add('hl-selected');}
+      else{
+        hlSelectedSet.forEach(function(r){r.classList.remove('hl-selected');});
+        hlSelectedSet.clear();
+        all.slice(lo,hi+1).forEach(function(r){hlSelectedSet.add(r);r.classList.add('hl-selected');});
+      }
     }
   } else {
     // First tap — open bar with this verse
@@ -2976,8 +3028,15 @@ function hlShowToolbar(row,e){
     bar.style.bottom=vvGap+'px';
   }
   if(mainEl)mainEl.style.paddingBottom=(80+vvGap+24)+'px';
-  // Show swatch active state based on first selected verse
-  var data=hlLoad(),n=row.id.replace('vr-',''),cur=data[hlKey(bi,ci,n)]||null;
+  // A swatch shows as active only when every selected verse is that colour:
+  // a mixed selection must not claim a state it does not have, since the
+  // next tap depends on it (see hlApply).
+  var data=hlLoad(),cur,first=true;
+  hlSelectedSet.forEach(function(r){
+    var c=data[hlKey(bi,ci,r.id.replace('vr-',''))]||null;
+    if(first){cur=c;first=false;}else if(c!==cur)cur=null;
+  });
+  if(first)cur=null;
   var koC={y:'노란색',g:'초록색',b:'파란색',p:'보라색',r:'빨간색'},enC={y:'Yellow',g:'Green',b:'Blue',p:'Purple',r:'Red'};
   bar.querySelectorAll('.hl-bar-swatch').forEach(function(s){
     s.classList.toggle('active',s.dataset.color===cur);
@@ -3012,11 +3071,11 @@ function hlAttach(){
 }
 document.addEventListener('click',function(e){
   var bar=document.getElementById('hl-bar');
-  if(bar&&bar.classList.contains('visible')&&!bar.contains(e.target)&&!e.target.closest('.verse-row')) hlHideToolbar();
+  if(bar&&bar.classList.contains('visible')&&!bar.contains(e.target)&&!e.target.closest('.verse-row')&&!e.target.closest('#copy-picker')) hlHideToolbar();
 });
 document.addEventListener('touchstart',function(e){
   var bar=document.getElementById('hl-bar');
-  if(bar&&bar.classList.contains('visible')&&!bar.contains(e.target)&&!e.target.closest('.verse-row')) hlHideToolbar();
+  if(bar&&bar.classList.contains('visible')&&!bar.contains(e.target)&&!e.target.closest('.verse-row')&&!e.target.closest('#copy-picker')) hlHideToolbar();
 },{passive:true});
 function scrollToVerse(n){var el=document.getElementById('vr-'+n),m=document.getElementById('main');if(el&&m)m.scrollTop+=el.getBoundingClientRect().top-m.getBoundingClientRect().top-20;}
 function scrollToFn(id){var el=document.getElementById(id),m=document.getElementById('main');if(el&&m)m.scrollTop+=el.getBoundingClientRect().top-m.getBoundingClientRect().top-20;}
