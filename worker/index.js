@@ -3141,8 +3141,9 @@ async function handleApiBibleChapter(env, url, cors, translationId, bookNum, cha
   const apiUrl = `https://rest.api.bible/v1/bibles/${translationId}/chapters/${chapterId}?${params}`;
 
   const resp = await fetch(apiUrl, { headers: { 'api-key': env.API_BIBLE_KEY } });
-  // A reader's own request counts against the month too (see refreshApiBibleStore).
-  if (resp.ok) await countApiBibleCall(env);
+  // A reader's own request counts against the month too (see refreshApiBibleStore),
+  // whether or not it succeeded:  api.bible counts the request.
+  await addApiBibleCalls(env, 1);
   if (!resp.ok) {
     const body = await resp.text().catch(() => '');
     return new Response(JSON.stringify({error: 'apibible_status_' + resp.status, body: body.slice(0, 500)}), {
@@ -3339,7 +3340,7 @@ async function getApiBibleSearchIndex(env, translationId) {
 // parsed [{verse, text}] list, or throws on failure.  Used both by the live
 // chapter handler (via cache) and by the index builder.  Includes a small
 // 429-aware retry like fetchChapterFromEsv.
-async function fetchChapterFromApiBible(translationId, usfmCode, chapter, env) {
+async function fetchChapterFromApiBible(translationId, usfmCode, chapter, env, tally) {
   const chapterId = `${usfmCode}.${chapter}`;
   const params = new URLSearchParams({
     // HTML, not text: text runs a table's cells together with nothing between
@@ -3357,6 +3358,8 @@ async function fetchChapterFromApiBible(translationId, usfmCode, chapter, env) {
   const apiUrl = `https://rest.api.bible/v1/bibles/${translationId}/chapters/${chapterId}?${params}`;
   for (let attempt = 0; attempt < 5; attempt++) {
     const resp = await fetch(apiUrl, { headers: { 'api-key': env.API_BIBLE_KEY } });
+    // Every request, retries and failures included:  api.bible counts them all.
+    if (tally) tally.n++;
     if (resp.ok) {
       const data = await resp.json();
       if (!data?.data?.content) throw new Error(`empty content for ${chapterId}`);
@@ -3368,9 +3371,9 @@ async function fetchChapterFromApiBible(translationId, usfmCode, chapter, env) {
       continue;
     }
     const body = await resp.text().catch(() => '');
-    throw new Error(`status ${resp.status} for ${chapterId}: ${body.slice(0, 200)}`);
+    throw Object.assign(new Error(`status ${resp.status} for ${chapterId}: ${body.slice(0, 200)}`), { status: resp.status });
   }
-  throw new Error(`429 retries exhausted for ${chapterId}`);
+  throw Object.assign(new Error(`429 retries exhausted for ${chapterId}`), { status: 429 });
 }
 
 // ---- Keeping the api.bible translations stored ----
@@ -3404,9 +3407,11 @@ async function fetchChapterFromApiBible(translationId, usfmCode, chapter, env) {
 //     there until that copy expires.  The 1,026 NLT chapters restored on
 //     21 November 2026 counted as missing and would otherwise have gone first,
 //     five days of runs while NIV and The Message expired behind them.
-//   - Capped:  every api.bible call is counted per month (countApiBibleCall),
-//     and this job stops for the month at CRON_MONTHLY_BUDGET, leaving the
-//     rest of the 5,000 for readers' own requests.
+//   - Capped:  every api.bible request is counted per month
+//     (addApiBibleCalls), failures and retries included, and this job stops
+//     for the month at CRON_MONTHLY_BUDGET, leaving the rest of the 5,000
+//     for readers' own requests.  A run adds its requests in one write after
+//     its chapters are stored, and stops at once if api.bible refuses it.
 //
 // KLB is left out:  no longer offered, only builds from before The Message
 // came back still read it, and those reads cache it as they always did.
@@ -3423,12 +3428,32 @@ async function apiBibleCallsThisMonth(env) {
   if (!env.COMMENTARY_KV) return 0;
   return parseInt((await env.COMMENTARY_KV.get(apiBibleCallKey())) || '0', 10) || 0;
 }
-/** Count one api.bible call.  Read-modify-write, so two at once can count as
- *  one;  it is a budget, not a ledger.  Kept 40 days. */
-async function countApiBibleCall(env) {
-  if (!env.COMMENTARY_KV) return;
-  const n = await apiBibleCallsThisMonth(env);
-  await env.COMMENTARY_KV.put(apiBibleCallKey(), String(n + 1), { expirationTtl: 40 * 86400 });
+/**
+ * Add `n` api.bible requests to this month's count.  Read-modify-write, so
+ * two at once can count as one;  it is a budget, not a ledger.  Kept 40 days.
+ *
+ * NEVER THROWS, and is written as seldom as possible.  KV takes one write a
+ * second to any one key, and this used to be written after every call:  the
+ * hourly job fetched the next chapter well inside that second, the write was
+ * refused (429), and the throw took the job's catch, so a chapter api.bible
+ * had already charged for was neither stored nor counted -- and was due, and
+ * fetched and charged again, the next hour.  December 2026 counted 3,084 here
+ * against api.bible's 4,504.  Now the job adds its whole run in one write,
+ * after the chapters are stored, and a refused write waits out the second and
+ * tries once more rather than costing anything.
+ */
+async function addApiBibleCalls(env, n) {
+  if (!env.COMMENTARY_KV || !n) return;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const was = await apiBibleCallsThisMonth(env);
+      await env.COMMENTARY_KV.put(apiBibleCallKey(), String(was + n), { expirationTtl: 40 * 86400 });
+      return;
+    } catch (e) {
+      if (attempt === 0) await new Promise((r) => setTimeout(r, 1100));
+      else console.log(`apibible-count: could not add ${n}: ${e && e.message}`);
+    }
+  }
 }
 
 async function refreshApiBibleStore(env) {
@@ -3468,22 +3493,42 @@ async function refreshApiBibleStore(env) {
     }
   }
   due.sort((a, b) => a.at - b.at);
-  let refreshed = 0, failed = 0;
-  for (const d of due.slice(0, Math.min(REFRESH_PER_RUN, CRON_MONTHLY_BUDGET - used))) {
-    try {
-      const payload = await fetchChapterFromApiBible(d.id, d.usfm, d.chapter, env);
-      await countApiBibleCall(env);
-      await env.COMMENTARY_KV.put(
-        `apibible_raw_v2_${d.id}_${d.usfm}.${d.chapter}`,
-        JSON.stringify({ data: payload.data, meta: payload.meta }),
-        { expirationTtl: API_BIBLE_CACHE_TTL },
-      );
-      refreshed++;
-    } catch (e) {
-      failed++;
+  // Every request this run makes, retries and failures included, added to
+  // the month in ONE write at the end (see addApiBibleCalls).
+  const tally = { n: 0 };
+  const room = CRON_MONTHLY_BUDGET - used;
+  let refreshed = 0, failed = 0, unstored = 0, stopped = '';
+  try {
+    for (const d of due.slice(0, Math.min(REFRESH_PER_RUN, room))) {
+      if (tally.n >= room) { stopped = 'budget'; break; }
+      let payload;
+      try {
+        payload = await fetchChapterFromApiBible(d.id, d.usfm, d.chapter, env, tally);
+      } catch (e) {
+        failed++;
+        // Refused for the key or the quota, or still rate-limited after the
+        // fetcher's own retries:  every further request this hour would be
+        // refused too, and each is counted against the month.  Stop.
+        if (e && (e.status === 401 || e.status === 403 || e.status === 429)) { stopped = `status ${e.status}`; break; }
+        continue;
+      }
+      // Stored straight away, before anything else can fail:  api.bible has
+      // charged for it, and a chapter thrown away is a chapter paid for twice.
+      try {
+        await env.COMMENTARY_KV.put(
+          `apibible_raw_v2_${d.id}_${d.usfm}.${d.chapter}`,
+          JSON.stringify({ data: payload.data, meta: payload.meta }),
+          { expirationTtl: API_BIBLE_CACHE_TTL },
+        );
+        refreshed++;
+      } catch (e) {
+        unstored++;
+      }
     }
+  } finally {
+    await addApiBibleCalls(env, tally.n);
   }
-  console.log(`apibible-store: due ${due.length}, refreshed ${refreshed}, failed ${failed}`);
+  console.log(`apibible-store: due ${due.length}, requests ${tally.n}, refreshed ${refreshed}, failed ${failed}, not stored ${unstored}${stopped ? `, stopped (${stopped})` : ''}`);
 }
 
 // Walk a slice of the canonical chapter ordinals and either reuse the cached
@@ -3513,6 +3558,7 @@ async function handleBuildApiBibleIndex(env, url, cors) {
 
   const tuples = [];
   let fetched = 0, fromCache = 0, errored = 0;
+  const apiTally = { n: 0 }; // api.bible requests this build made;  counted below
   const errors = [];
 
   const ordinals = [];
@@ -3532,7 +3578,7 @@ async function handleBuildApiBibleIndex(env, url, cors) {
           if (cached) { chapterPayload = cached; fromCache++; }
         }
         if (!chapterPayload) {
-          chapterPayload = await fetchChapterFromApiBible(translationId, usfm, chapter, env);
+          chapterPayload = await fetchChapterFromApiBible(translationId, usfm, chapter, env, apiTally);
           if (env.COMMENTARY_KV) {
             // Store WITHOUT the FUMS token; same shape as the on-demand chapter handler.
             const toStore = JSON.stringify({ data: chapterPayload.data, meta: chapterPayload.meta });
@@ -3557,6 +3603,7 @@ async function handleBuildApiBibleIndex(env, url, cors) {
   if (env.COMMENTARY_KV) {
     await env.COMMENTARY_KV.put(chunkKey, JSON.stringify(tuples));
   }
+  await addApiBibleCalls(env, apiTally.n);
 
   const nextFrom = from + size;
   const done = nextFrom >= TOTAL_CHAPTERS;
