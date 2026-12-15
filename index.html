@@ -1230,8 +1230,10 @@ function showConfirm(msg,cb,opts){
 function confirmOk(){document.getElementById('confirm-modal').classList.add('hidden');if(_confirmCb)_confirmCb();_confirmCb=null;}
 function confirmCancel(){document.getElementById('confirm-modal').classList.add('hidden');_confirmCb=null;}
 function progReset(){
-  var msg=langOrder==='ko-en'?'읽기 진도를 초기화할까요? 되돌릴 수 없습니다.':'Reset all reading progress? This cannot be undone.';
-  showConfirm(msg,function(){localStorage.removeItem(PROGRESS_KEY);progShowOverview();});
+  var msg=langOrder==='ko-en'
+    ?'읽음으로 표시한 모든 장을 초기화합니다.  읽은 날짜와 연속 기록은 그대로 남습니다.  되돌릴 수 없습니다.'
+    :'Clears every chapter marked read.  The days you read and your streak are kept.  This cannot be undone.';
+  showConfirm(msg,function(){progResetAll();progShowOverview();});
 }
 function progShowOverview(){
   progView='overview';
@@ -9821,7 +9823,7 @@ async function fbMergeProgress(uid){
       deleted:data.deleted===true
     };
   });
-  var localProg=progLoad(), localTs=progTsLoad();
+  var localProg=progLoad(), localTs=progTsLoad(), resets=progResetLoad();
   var allKeys=new Set([...Object.keys(remote),...Object.keys(localProg)]);
   var nextProg={},nextTs={},pushes=[];
   allKeys.forEach(function(k){
@@ -9836,7 +9838,11 @@ async function fbMergeProgress(uid){
       nextTs[k]=lTs;
       pushes.push({key:k, payload: lHas
         ? Object.assign({},localProg[k],{_updatedAt:lTs,updatedAt:lTs,_srv:fb.serverTimestamp(),readAt:typeof localProg[k].readAt==='number'?localProg[k].readAt:lTs})
-        : {deleted:true,_updatedAt:lTs,updatedAt:lTs,_srv:fb.serverTimestamp()}});
+        // An un-mark made here while signed out.  A full replace, so it keeps
+        // the reading history the server had, and the reset flag when the
+        // un-mark was a reset (see progResetAll).
+        : Object.assign({deleted:true,_updatedAt:lTs,updatedAt:lTs,_srv:fb.serverTimestamp()},
+                        progHistory(r), resets[k]===lTs?{reset:true}:{})});
     } else {
       if(r && !r.deleted && (r.date||r.readAt)) nextProg[k]=progEntryFromRemote(r);
       else if(lHas) nextProg[k]=localProg[k];
@@ -10045,6 +10051,61 @@ function fbPushHighlight(key){
 // reading day for every device, permanently.  The app does the same thing on
 // its side (see progress.ts pushProgressToFirestore).
 var progLastKnown={};
+
+// 읽기 진도 초기화 clears the checkmarks and nothing else, as the app's
+// eraseAllProgress does.  It used to remove only this browser's copy:  the
+// server kept every chapter, the timestamps stayed where they were, and the
+// next sync handed every checkmark straight back.
+//
+// Now every chapter becomes a tombstone that keeps when it was read (date,
+// source, readAt) and carries `reset: true`, which tells the app the reading
+// still counts toward the streak and the calendar, the reset day included.
+// The clock is fresh, so every device takes it as an ordinary change.  Written
+// with merge, so a record only the server holds keeps its own history.
+//
+// PROGRESS_RESET_KEY remembers which chapters the reset cleared, at which
+// clock, for the one other path that can push them:  fbMergeProgress at
+// sign-in, when this browser's clock is the newer one.
+var PROGRESS_RESET_KEY='krengbible_progress_reset';
+function progResetLoad(){try{return JSON.parse(localStorage.getItem(PROGRESS_RESET_KEY)||'{}');}catch(e){return {};}}
+function progResetSave(d){try{localStorage.setItem(PROGRESS_RESET_KEY,JSON.stringify(d));}catch(e){}}
+
+/** The reading history a tombstone keeps, from a local entry or a remote one. */
+function progHistory(e){
+  if(!e) return {};
+  var date=e.date;
+  if(!date && typeof e.readAt==='number'){
+    var d=new Date(e.readAt);
+    date=d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+  }
+  if(!date) return {};
+  var h={date:date, source:e.source==='auto'?'auto':'manual'};
+  if(typeof e.readAt==='number') h.readAt=e.readAt;
+  return h;
+}
+
+async function progResetAll(){
+  var prog=progLoad(), ts=progTsLoad(), resets=progResetLoad(), t=Date.now();
+  Object.keys(prog).forEach(function(k){ ts[k]=t; resets[k]=t; });
+  progSave({}); progTsSave(ts); progResetSave(resets);
+  if(!fbActiveUid || !window.fb) return;
+  var fb=window.fb, uid=fbActiveUid;
+  try{
+    // Everything this browser held, and everything still marked on the
+    // server, so no chapter survives as read on any device.
+    var snap=await fb.getDocs(fb.collection(window.fbDB,'users',uid,'progress'));
+    var keys={};
+    Object.keys(prog).forEach(function(k){ keys[k]=true; });
+    snap.forEach(function(d){ if(d.data().deleted!==true) keys[d.id]=true; });
+    ts=progTsLoad(); resets=progResetLoad();
+    Object.keys(keys).forEach(function(k){ ts[k]=t; resets[k]=t; });
+    progTsSave(ts); progResetSave(resets);
+    await Promise.all(Object.keys(keys).map(function(k){
+      var tomb=Object.assign({deleted:true,reset:true,_updatedAt:t,updatedAt:t,_srv:fb.serverTimestamp()}, progHistory(prog[k]));
+      return fb.setDoc(fb.doc(window.fbDB,'users',uid,'progress',k), tomb, {merge:true}).catch(function(){});
+    }));
+  }catch(e){}
+}
 
 function fbPushProgress(key){
   if(fbIsSuppressed() || !fbActiveUid || !window.fb) return;
