@@ -691,7 +691,8 @@ import {
   setPersistence, browserLocalPersistence
 } from "https://www.gstatic.com/firebasejs/12.13.0/firebase-auth.js";
 import {
-  initializeFirestore, collection, doc, getDocs, setDoc, deleteDoc, onSnapshot, serverTimestamp
+  initializeFirestore, collection, doc, getDocs, setDoc, deleteDoc, onSnapshot, serverTimestamp,
+  updateDoc, arrayUnion, arrayRemove, deleteField
 } from "https://www.gstatic.com/firebasejs/12.13.0/firebase-firestore.js";
 
 const firebaseConfig = {
@@ -743,6 +744,8 @@ window.fb = {
     return deleteUser(u);
   },
   collection, doc, getDocs, setDoc, deleteDoc, onSnapshot,
+  // The daily log's set operations -- see progLogOp.
+  updateDoc, arrayUnion, arrayRemove, deleteField,
   // A server-stamped field (`_srv`) rides on every synced record write, see
   // the app's syncEngine.ts:  the app's incremental sync filters on it, so a
   // record this site writes is found by every device whatever their clocks
@@ -1142,6 +1145,10 @@ function progMarkRead(b,c,src){
   // built with toISOString() — UTC — so an evening read is stamped a day late;
   // the instant cannot be, and it is what the app reads.
   if(!d[k]){d[k]={date:new Date().toISOString().slice(0,10),source:src,readAt:Date.now()};progSave(d);if(typeof stampProg==='function'){stampProg(k);fbPushProgress(k);}}
+  // The daily log, every time a chapter is read to its end -- a re-read is a
+  // day of reading too, as the reminder signal below already treats it.
+  // Grid ticks are not reading and never come through here.
+  if(src==='auto'&&typeof progLogOp==='function') progLogOp(k,Date.now());
   // Outside the !d[k] guard on purpose: re-opening a chapter you have already
   // read still means you read TODAY, and that is the signal the evening
   // reminder checks.  The progress doc itself stays write-once.
@@ -1155,6 +1162,9 @@ function progToggleManual(b,c){
   // stop it counting as read;  it should not erase the record of WHEN it was
   // read, which is unrecoverable once the doc is overwritten.
   if(d[k])progLastKnown[k]=d[k];
+  // An un-check takes the chapter back out of TODAY's log, as in the app:  an
+  // un-mark takes back the day it is made on and no other.
+  if(d[k]&&typeof progLogOp==='function') progLogOp(k,0);
   if(d[k])delete d[k];else d[k]={date:new Date().toISOString().slice(0,10),source:'manual',readAt:Date.now()};
   progSave(d);
   if(typeof stampProg==='function'){stampProg(k);fbPushProgress(k);}
@@ -9751,6 +9761,8 @@ async function fbStartSync(uid){
   fbSyncUnsubs.push(fbListenNotes(uid));
   fbSyncUnsubs.push(fbListenSettings(uid));
   fbSyncUnsubs.push(fbListenPosition(uid));
+  // Anything logged while signed out or offline.
+  fbFlushLog();
 }
 
 function fbStopSync(){
@@ -10051,6 +10063,72 @@ function fbPushHighlight(key){
 // reading day for every device, permanently.  The app does the same thing on
 // its side (see progress.ts pushProgressToFirestore).
 var progLastKnown={};
+
+// ===== The daily log:  users/{uid}/readDays/{day} =====
+//
+// The record of days read, shared with the app (src/stores/progress.ts there
+// has the full story).  One document per LOCAL day:  `chapters` is the set read
+// that day, `times` when each was read.  Written as set operations, so the
+// site and any number of phones add to a day without overwriting each other,
+// and with no `updatedAt`:  a device-clock stamp there gets a write refused by
+// the per-user rule whenever another device's clock ran ahead.
+//
+// Owed until it lands, in localStorage:  day -> chapter -> op, an op above 1 an
+// add at that instant, 0 a removal.  Signed out, it waits for the account that
+// signs in, as the app's signed-out reading does.
+var LOG_PENDING_KEY='krengbible_log_pending';
+function logPendingLoad(){try{return JSON.parse(localStorage.getItem(LOG_PENDING_KEY)||'{}');}catch(e){return {};}}
+function logPendingSave(d){try{localStorage.setItem(LOG_PENDING_KEY,JSON.stringify(d));}catch(e){}}
+function logLocalDay(ms){
+  var d=new Date(ms);
+  return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');
+}
+function progLogOp(key,op){
+  var day=logLocalDay(Date.now()), p=logPendingLoad();
+  p[day]=p[day]||{};
+  p[day][key]=op;
+  logPendingSave(p);
+  fbFlushLog();
+}
+var logFlushing=false;
+async function fbFlushLog(){
+  if(logFlushing||!fbActiveUid||!window.fb) return;
+  logFlushing=true;
+  var fb=window.fb, uid=fbActiveUid;
+  try{
+    var p=logPendingLoad();
+    for(var day of Object.keys(p)){
+      var ops=p[day]||{};
+      var adds=Object.keys(ops).filter(function(k){return ops[k]>0;});
+      var removes=Object.keys(ops).filter(function(k){return ops[k]===0;});
+      var ref=fb.doc(window.fbDB,'users',uid,'readDays',day);
+      if(adds.length){
+        var times={};
+        adds.forEach(function(k){ if(ops[k]>1) times[k]=ops[k]; });
+        await fb.setDoc(ref, Object.assign(
+          {day:day, chapters:fb.arrayUnion.apply(null,adds), _srv:fb.serverTimestamp()},
+          Object.keys(times).length?{times:times}:{}), {merge:true});
+      }
+      if(removes.length){
+        var upd={chapters:fb.arrayRemove.apply(null,removes), _srv:fb.serverTimestamp()};
+        removes.forEach(function(k){ upd['times.'+k]=fb.deleteField(); });
+        // updateDoc, so un-checking on a day with nothing logged creates no
+        // empty day document.  A missing day is the answer already.
+        try{ await fb.updateDoc(ref,upd); }
+        catch(e){ if(!(e&&e.code==='not-found')) throw e; }
+      }
+      // Forget exactly what was sent;  anything added meanwhile stays owed.
+      var cur=logPendingLoad(), cd=cur[day]||{};
+      Object.keys(ops).forEach(function(k){ if(cd[k]===ops[k]) delete cd[k]; });
+      if(Object.keys(cd).length) cur[day]=cd; else delete cur[day];
+      logPendingSave(cur);
+    }
+  }catch(e){
+    // Stays owed;  retried on the next op or sign-in.
+  }finally{
+    logFlushing=false;
+  }
+}
 
 // 읽기 진도 초기화 clears the checkmarks and nothing else, as the app's
 // eraseAllProgress does.  It used to remove only this browser's copy:  the
