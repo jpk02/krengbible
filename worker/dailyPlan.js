@@ -90,8 +90,10 @@ function isHolyWeek(date) {
   return d >= toDayNumber(palmSunday(y)) && d <= toDayNumber(easterSunday(y));
 }
 
+/** Dec 18-25, as krengbible-app's src/data/christmasReadings.ts sets it.  The
+ *  insert used to run to Dec 31;  from Dec 26 the regular plan resumes. */
 function isChristmasDay(date) {
-  return date.getMonth() === 11 && date.getDate() >= 18;
+  return date.getMonth() === 11 && date.getDate() >= 18 && date.getDate() <= 25;
 }
 
 /** December wins even during Holy Week — the two cannot overlap in practice, but the app resolves it this way and this file must resolve it the same. */
